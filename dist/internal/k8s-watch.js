@@ -36,8 +36,10 @@ function removeListener(serviceName, listener) {
     listeners.delete(listener);
     if (listeners.size === 0) {
         listenersByServiceName.delete(serviceName);
-        // MSED do we want to stop here?
-        stopWatch();
+        // Only stop the watch when ALL services have no listeners remaining
+        if (listenersByServiceName.size === 0) {
+            stopWatch();
+        }
     }
 }
 function getEndpoints(serviceName) {
