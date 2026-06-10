@@ -8,6 +8,7 @@ export type K8SListener = () => void;
 
 let watch: k8s.Watch | undefined;
 let watchRequest: AbortController | undefined;
+let starting = false;
 const listenersByServiceName = new Map<string, Set<K8SListener>>();
 const endpointsByEndpointName = new Map<string, Endpoint>();
 const grpcEndpointByServiceName = new Map<string, GrpcEndpoint[]>();
@@ -102,9 +103,10 @@ function normalizeEndpointSlice(endpointSlice: k8s.V1EndpointSlice): Endpoint | 
 
 async function startWatch(): Promise<void> {
   try {
-    if (watch !== undefined || !hasListeners()) {
+    if (watch !== undefined || starting || !hasListeners()) {
       return;
     }
+    starting = true;
 
     // Cache KubeConfig and related clients to avoid creating new https.Agent
     // instances on every watch reconnection, which causes socket/FD leaks.
@@ -185,6 +187,8 @@ async function startWatch(): Promise<void> {
     // swallow all errors in the watch
     logger.errorError?.(e, 'watch start error');
     backoffWatch();
+  } finally {
+    starting = false;
   }
 }
 
