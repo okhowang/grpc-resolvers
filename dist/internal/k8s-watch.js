@@ -8,8 +8,9 @@ const k8s = tslib_1.__importStar(require("@kubernetes/client-node"));
 const lodash_shuffle_1 = tslib_1.__importDefault(require("lodash.shuffle"));
 const logging_js_1 = require("./logging.js");
 const logger = (0, logging_js_1.makeLogger)('k8s-watch');
-let watch;
 let watchRequest;
+let starting = false;
+let backoffTimer;
 const listenersByServiceName = new Map();
 const endpointsByEndpointName = new Map();
 const grpcEndpointByServiceName = new Map();
@@ -24,29 +25,29 @@ let watchInstance;
 let watchNamespace;
 function addListener(serviceName, listener) {
     logger.debug?.(`watch addListener ${serviceName}`);
-    const listeners = listenersByServiceName.get(serviceName) ?? new Set();
-    listenersByServiceName.set(serviceName, listeners);
+    let listeners = listenersByServiceName.get(serviceName);
+    if (!listeners) {
+        listeners = new Set();
+        listenersByServiceName.set(serviceName, listeners);
+    }
     listeners.add(listener);
     void startWatch();
 }
 function removeListener(serviceName, listener) {
     logger.debug?.(`watch removeListener ${serviceName}`);
-    const listeners = listenersByServiceName.get(serviceName) ?? new Set();
-    listenersByServiceName.set(serviceName, listeners);
+    const listeners = listenersByServiceName.get(serviceName);
+    if (!listeners) {
+        return;
+    }
     listeners.delete(listener);
     if (listeners.size === 0) {
         listenersByServiceName.delete(serviceName);
-        // Only stop the watch when ALL services have no listeners remaining
-        if (listenersByServiceName.size === 0) {
-            stopWatch();
-        }
     }
+    // The watch keeps running — never stopping eliminates all race conditions
+    // around cooperative stop/restart and the stopIntentionally flag.
 }
 function getEndpoints(serviceName) {
     return grpcEndpointByServiceName.get(serviceName) ?? [];
-}
-function hasListeners() {
-    return listenersByServiceName.size > 0;
 }
 function normalizeEndpointSlice(endpointSlice) {
     logger.debug?.('endpoint slice', endpointSlice);
@@ -69,9 +70,10 @@ function normalizeEndpointSlice(endpointSlice) {
 }
 async function startWatch() {
     try {
-        if (watch !== undefined || !hasListeners()) {
+        if (watchRequest !== undefined || starting) {
             return;
         }
+        starting = true;
         // Cache KubeConfig and related clients to avoid creating new https.Agent
         // instances on every watch reconnection, which causes socket/FD leaks.
         if (!kc || !discoveryApi || !watchInstance || !watchNamespace) {
@@ -114,8 +116,7 @@ async function startWatch() {
             notifyListeners(changedServiceName);
         }
         // now start the watch, picking up from where the initial list left off
-        watch = watchInstance;
-        watchRequest = await watch.watch(`/apis/discovery.k8s.io/v1/namespaces/${watchNamespace}/endpointslices`, { resourceVersion: endpointSlices.metadata?.resourceVersion }, (type, apiObj) => {
+        watchRequest = await watchInstance.watch(`/apis/discovery.k8s.io/v1/namespaces/${watchNamespace}/endpointslices`, { resourceVersion: endpointSlices.metadata?.resourceVersion }, (type, apiObj) => {
             // convert to endpoints
             const endpoint = normalizeEndpointSlice(apiObj);
             if (!endpoint) {
@@ -131,35 +132,28 @@ async function startWatch() {
             // notify the listeners
             notifyListeners(endpoint.serviceName);
         }, (e) => {
+            watchRequest = undefined;
             logger.errorError?.(e, 'watch terminated');
-            backoffWatch();
+            scheduleReconnect();
         });
     }
     catch (e) {
-        // swallow all errors in the watch
         logger.errorError?.(e, 'watch start error');
-        backoffWatch();
+        scheduleReconnect();
+    }
+    finally {
+        starting = false;
     }
 }
-function backoffWatch() {
+function scheduleReconnect() {
     // MSED - add proper backoff logic on restarting the watch
-    stopWatch();
-    setTimeout(() => {
+    if (backoffTimer !== undefined) {
+        clearTimeout(backoffTimer);
+    }
+    backoffTimer = setTimeout(() => {
+        backoffTimer = undefined;
         void startWatch();
     }, 1000);
-}
-function stopWatch() {
-    try {
-        if (watchRequest) {
-            watchRequest.abort();
-        }
-    }
-    catch (e) {
-        // swallow errors attempting to stop the watch, nothing we can do about it
-        logger.errorError?.(e, 'watch stop error');
-    }
-    watch = undefined;
-    watchRequest = undefined;
 }
 function rebuildGrpcEndpoints(serviceName) {
     grpcEndpointByServiceName.set(serviceName, Array.from(endpointsByEndpointName.values())
